@@ -8,6 +8,7 @@ export type UserProfile = {
   fullName: string;
   city: string;
   favouriteSport: SportId;
+  playingRole?: string;
   createdAt: string;
 };
 
@@ -20,6 +21,7 @@ export type Match = {
   format: string;
   overs: number;
   host: string;
+  hostId?: string;
   sport: SportId;
   status: MatchStatus;
   players: string[];

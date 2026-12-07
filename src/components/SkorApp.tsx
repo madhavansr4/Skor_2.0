@@ -5,14 +5,17 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity, ArrowDownRight, ArrowLeft, ArrowRight, Bell, CalendarDays, Check,
   ChevronRight, Clock3, Flame, Grid2X2, Home, MapPin,
-  Menu, Plus, Search, ShieldCheck, Sparkles, Trophy, UserRound,
+  Menu, Plus, Search, ShieldCheck, Sparkles, Trash2, Trophy, UserRound,
   Users, X, Zap, LogOut, ChartNoAxesCombined, Medal, CircleUserRound
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { Match, SportId, UserProfile } from "@/lib/types";
 import CricketWorkspace from "@/components/CricketWorkspace";
-import { addActivity, clearProfile, readActivity, readMatches, readProfile, saveMatches, saveProfile } from "@/lib/demo-store";
-import { getSupabase, isSupabaseConfigured } from "@/lib/supabase";
+import {
+  addActivity, clearProfile, deleteDemoMatch, ensureUserInPlayers,
+  readActivity, readMatches, readProfile, readTeams, saveMatches, saveProfile
+} from "@/lib/demo-store";
+import { getSupabase, getSupabaseHost, isSupabaseConfigured } from "@/lib/supabase";
 import { loadCommunityData } from "@/lib/shared-data";
 
 type Page = "home" | "sports" | "matches" | "activity" | "profile" | "cricket" | "score" | "teams" | "players" | "community";
@@ -26,9 +29,9 @@ const sportCards: {id:SportId;name:string;sub:string;emoji:string;tag:string;cla
   {id:"tennis",name:"Tennis",sub:"Make every point count",emoji:"🎾",tag:"COMING NEXT",className:"sport-tennis"}
 ];
 
-const initialMatch: Omit<Match,"id"|"host"|"players"|"status"|"scoreA"|"wicketsA"|"oversA"|"scoreB"|"wicketsB"|"oversB"> = {
+const initialMatch: Omit<Match,"id"|"host"|"hostId"|"players"|"status"|"scoreA"|"wicketsA"|"oversA"|"scoreB"|"wicketsB"|"oversB"> = {
   title:"", venue:"", date:"2026-12-13", time:"07:00", format:"T20", overs:20,
-  sport:"cricket", maxPlayers:22, teamA:"Team A", teamB:"Team B"
+  sport:"cricket", maxPlayers:22, teamA:"", teamB:""
 };
 
 function Brand({small=false}:{small?:boolean}) {
@@ -73,7 +76,12 @@ export default function SkorApp() {
 
   // Supabase anonymous Auth gives demo-OTP users a real, persistent database
   // session without sending SMS. The entered phone is stored as unverified data.
-  async function refreshCommunityData(userId?: string) {
+  const refreshCommunityData = useCallback(async (userId?: string) => {
+    if (!isSupabaseConfigured) {
+      setMatches(readMatches());
+      setActivity(readActivity());
+      return;
+    }
     const supabase = getSupabase();
     if (!supabase || !userId) return;
     const data = await loadCommunityData(supabase, userId);
@@ -87,7 +95,7 @@ export default function SkorApp() {
     } else {
       setScreen("profile");
     }
-  }
+  }, []);
 
   useEffect(()=>{
     let alive = true;
@@ -122,7 +130,14 @@ export default function SkorApp() {
       } else {
         setMatches(readMatches());
         setActivity(readActivity());
-        const p = readProfile(); setProfile(p); if (p) setScreen("app"); else setScreen("phone");
+        const p = readProfile();
+        if (p) {
+          ensureUserInPlayers(p);
+          setProfile(p);
+          setScreen("app");
+        } else {
+          setScreen("phone");
+        }
       }
       if (alive) setBooted(true);
     }
@@ -134,22 +149,32 @@ export default function SkorApp() {
     return () => { alive = false; auth?.data.subscription.unsubscribe(); };
   },[]);
 
-  // Realtime keeps match lists in sync when another SKOR player creates or joins a match.
+  // Realtime keeps match lists and live scores in sync across signed-in users and tabs.
   useEffect(()=>{
-    if (!isSupabaseConfigured || !profile?.id) return;
+    if (!profile?.id) return;
+    if (!isSupabaseConfigured) {
+      const onStorage = () => { void refreshCommunityData(profile.id); };
+      window.addEventListener("storage", onStorage);
+      return () => window.removeEventListener("storage", onStorage);
+    }
     const supabase = getSupabase();
     if (!supabase) return;
     const channel = supabase.channel("skor-community-live")
       .on("postgres_changes", { event: "*", schema: "public", table: "matches" }, () => { void refreshCommunityData(profile.id); })
+      .on("postgres_changes", { event: "*", schema: "public", table: "match_innings" }, () => { void refreshCommunityData(profile.id); })
       .on("postgres_changes", { event: "*", schema: "public", table: "match_participants" }, () => { void refreshCommunityData(profile.id); })
       .subscribe();
     return () => { void supabase.removeChannel(channel); };
-  }, [profile?.id]);
+  }, [profile?.id, refreshCommunityData]);
 
   useEffect(()=>{
-    if(modal !== "create" || !isSupabaseConfigured) return;
-    getSupabase()?.from("teams").select("id,name").eq("sport_id","cricket").eq("is_public",true).order("name")
-      .then(({data,error})=>{ if(error) console.error("Unable to load cricket teams",error); else setCricketTeams(data || []); });
+    if (modal !== "create") return;
+    if (isSupabaseConfigured) {
+      getSupabase()?.from("teams").select("id,name").eq("sport_id","cricket").eq("is_public",true).order("name")
+        .then(({data,error})=>{ if(error) console.error("Unable to load cricket teams",error); else setCricketTeams(data || []); });
+    } else {
+      setCricketTeams(readTeams().map(t => ({ id: t.id, name: t.name })));
+    }
   },[modal]);
 
   useEffect(()=>{
@@ -158,7 +183,12 @@ export default function SkorApp() {
     return ()=>window.clearTimeout(t);
   },[toast]);
 
-  const currentMatch = matches.find(m=>m.id===selectedMatch) || matches.find(m=>m.status==="live") || null;
+  const currentMatch =
+    matches.find(m => m.id === selectedMatch) ||
+    matches.find(m => m.hostId && profile?.id && m.hostId === profile.id && m.status !== "completed") ||
+    matches.find(m => m.status === "live") ||
+    matches[0] ||
+    null;
   const upcoming = matches.filter(m=>m.status==="upcoming");
   const filteredMatches = useMemo(()=>matches.filter(m=>(m.title+" "+m.venue+" "+m.host).toLowerCase().includes(search.toLowerCase())),[matches,search]);
 
@@ -172,7 +202,7 @@ export default function SkorApp() {
       });
       if (!error) {
         const { data } = await supabase!.from("activity_events").select("id, payload, created_at").eq("visibility", "public").order("created_at", { ascending: false }).limit(30);
-        setActivity((data || []).map((x:any)=>({id:x.id,message:x.payload?.message || "Community update",at:x.created_at})));
+        setActivity((data || []).map((x: { id: string; payload: { message?: string } | null; created_at: string })=>({id:x.id,message:x.payload?.message || "Community update",at:x.created_at})));
       } else console.error("Activity save failed", error);
     } else {
       addActivity(message); setActivity(readActivity());
@@ -193,7 +223,20 @@ export default function SkorApp() {
     if (isSupabaseConfigured) {
       const supabase = getSupabase();
       const { error } = await supabase!.auth.signInAnonymously({ options: { data: { app: "SKOR", auth_mode: "demo_otp" } } });
-      if (error) { setOtpMessage(error.message + " Enable Anonymous Sign-Ins in Supabase Authentication settings."); return; }
+      if (error) {
+        const msg = error.message || "Unable to sign in.";
+        if (/anonymous/i.test(msg)) {
+          setOtpMessage(`${msg} Enable Anonymous Sign-Ins in Supabase Authentication settings.`);
+        } else if (/failed to fetch|network|load failed/i.test(msg)) {
+          const host = getSupabaseHost();
+          setOtpMessage(
+            `Could not reach Supabase (${host || "invalid URL"}). Check that NEXT_PUBLIC_SUPABASE_URL is an active https://...supabase.co project (not paused or localhost) and isn't blocked by a browser extension or network.`
+          );
+        } else {
+          setOtpMessage(msg);
+        }
+        return;
+      }
       const { data: { user } } = await supabase!.auth.getUser();
       if (user) {
         const { data: row } = await supabase!.from("user_profiles").select("*").eq("id", user.id).maybeSingle();
@@ -233,7 +276,10 @@ export default function SkorApp() {
   async function createMatch(e:React.FormEvent) {
     e.preventDefault();
     if(!profile) return;
-    if (isSupabaseConfigured && (!teamAId || !teamBId || teamAId === teamBId)) { setToast("Select two different teams from your saved Teams directory."); return; }
+    if (!teamAId || !teamBId || teamAId === teamBId) { setToast("Select two different teams from your saved Teams directory."); return; }
+    const selectedTeamA = cricketTeams.find(t => t.id === teamAId);
+    const selectedTeamB = cricketTeams.find(t => t.id === teamBId);
+    if (!selectedTeamA || !selectedTeamB) { setToast("Select valid teams from the Teams list."); return; }
     if (isSupabaseConfigured) {
       const supabase=getSupabase();
       const { data: { user } } = await supabase!.auth.getUser();
@@ -242,14 +288,45 @@ export default function SkorApp() {
       const { data: row, error } = await supabase!.from("matches").insert({
         sport_id:form.sport,title:form.title,venue_name:form.venue,created_by:user.id,starts_at:startsAt,
         match_format:form.format,overs_per_innings:form.overs,max_players:form.maxPlayers,
-        team_a_name:form.teamA,team_b_name:form.teamB,team_a_id:teamAId||null,team_b_id:teamBId||null,status:"upcoming",visibility:"public"
+        team_a_name:selectedTeamA.name,team_b_name:selectedTeamB.name,team_a_id:teamAId,team_b_id:teamBId,status:"upcoming",visibility:"public"
       }).select("id").single();
       if(error||!row){setToast(error?.message||"Unable to create match.");return;}
-      // The creator is already recorded on matches.created_by; no host participant row is needed.
       await refreshCommunityData(user.id);setModal(null);setForm(initialMatch);setTeamAId("");setTeamBId("");setSelectedMatch(row.id);setPage("score");await notify(`created ${form.title}`);return;
     }
-    const m:Match={...form,id:`SKR-${Math.floor(1000+Math.random()*9000)}`,host:profile.profileName,players:[profile.profileName],status:"upcoming",scoreA:0,wicketsA:0,oversA:0,scoreB:0,wicketsB:0,oversB:0};
-    const next=[m,...matches];setMatches(next);saveMatches(next);setModal(null);setForm(initialMatch);setSelectedMatch(m.id);setPage("matches");notify(`Match "${m.title}" created successfully.`);
+    const m:Match={
+      ...form,
+      id:`SKR-${Math.floor(1000+Math.random()*9000)}`,
+      host:profile.profileName,
+      hostId:profile.id,
+      players:[profile.profileName],
+      status:"upcoming",
+      teamA:selectedTeamA.name,
+      teamB:selectedTeamB.name,
+      teamAId,
+      teamBId,
+      scoreA:0,wicketsA:0,oversA:0,scoreB:0,wicketsB:0,oversB:0
+    };
+    const next=[m,...matches];setMatches(next);saveMatches(next);setModal(null);setForm(initialMatch);setTeamAId("");setTeamBId("");setSelectedMatch(m.id);setPage("score");notify(`Match "${m.title}" created. Confirm Playing XI to start scoring.`);
+  }
+  async function deleteMatchFromList(m: Match) {
+    if (!profile || m.hostId !== profile.id) return;
+    if (!window.confirm(`Delete "${m.title}"? This permanently removes its innings and ball-by-ball scorecard.`)) return;
+    if (isSupabaseConfigured) {
+      const supabase = getSupabase();
+      const { data: { user } } = await supabase!.auth.getUser();
+      if (!user || user.id !== m.hostId) { setToast("Only the match creator can delete this match."); return; }
+      const { error } = await supabase!.from("matches").delete().eq("id", m.id).eq("created_by", user.id);
+      if (error) { setToast(`Could not delete match: ${error.message}`); return; }
+      await refreshCommunityData(user.id);
+      if (selectedMatch === m.id) setSelectedMatch(null);
+      await notify(`deleted ${m.title}`);
+      return;
+    }
+    if (deleteDemoMatch(m.id, profile.id)) {
+      setMatches(readMatches());
+      if (selectedMatch === m.id) setSelectedMatch(null);
+      notify(`Match "${m.title}" deleted.`);
+    }
   }
   async function joinMatch(m:Match) {
     if(!profile) return;
@@ -289,7 +366,7 @@ export default function SkorApp() {
         <h1>Get in the <em>game.</em></h1><p className="muted">Enter your mobile number to join the SKOR community.</p>
         <form onSubmit={e=>{e.preventDefault();startPhoneFlow();}}><label>Mobile number</label><div className="phone-field"><span>🇮🇳 +91</span><input value={phone} onChange={e=>setPhone(e.target.value.replace(/\D/g,"").slice(0,10))} placeholder="Enter mobile number" inputMode="numeric" maxLength={10}/></div><Button type="submit" className="wide">CONTINUE <ArrowRight size={17}/></Button></form>
       </>:<>
-        <h1>Verify <em>it's you.</em></h1><p className="muted">Enter the SKOR demo code for {demoPhone}. No SMS will be sent during testing.</p>
+        <h1>Verify <em>it&apos;s you.</em></h1><p className="muted">Enter the SKOR demo code for {demoPhone}. No SMS will be sent during testing.</p>
         <form onSubmit={e=>{e.preventDefault();verifyOtp();}}><label>6-digit OTP</label><input className="otp-field" value={otp} onChange={e=>setOtp(e.target.value.replace(/\D/g,"").slice(0,6))} placeholder="• • • • • •" inputMode="numeric" maxLength={6}/><div className="otp-help"><span>SKOR demo OTP: <b>123456</b></span><button type="button" onClick={()=>setScreen("phone")}>Change number</button></div><Button type="submit" className="wide">VERIFY & CONTINUE <ArrowRight size={17}/></Button></form>
       </>}
       {otpMessage&&<div className="inline-error">{otpMessage}</div>}
@@ -331,16 +408,16 @@ export default function SkorApp() {
       <main className="page-content">
         <AnimatePresence mode="wait">
           <motion.div key={page} initial={{opacity:0,y:10}} animate={{opacity:1,y:0}} exit={{opacity:0,y:-8}} transition={{duration:.22}}>
-            {page==="home"&&<HomePage profile={profile!} matches={matches} onGo={go} onCreate={()=>setModal("create")} onOpenMatch={openMatch}/>}
+            {page==="home"&&<HomePage profile={profile!} matches={matches} onGo={go} onCreate={()=>setModal("create")} onOpenMatch={openMatch} onDelete={deleteMatchFromList}/>}
             {page==="sports"&&<SportsPage onSelect={()=>go("cricket")} onToast={notify}/>}
-            {page==="cricket"&&<CricketPage matches={matches.filter(m=>m.sport==="cricket")} onCreate={()=>setModal("create")} onJoin={()=>setModal("join")} onScore={()=>go("score")} onOpenMatch={openMatch}/>}
-            {page==="matches"&&<MatchesPage matches={filteredMatches} onCreate={()=>setModal("create")} onJoin={joinMatch} onOpen={openMatch}/>}
+            {page==="cricket"&&<CricketPage matches={matches.filter(m=>m.sport==="cricket")} currentUserId={profile!.id} onCreate={()=>setModal("create")} onJoin={()=>setModal("join")} onScore={()=>go("score")} onOpenMatch={openMatch} onDelete={deleteMatchFromList}/>}
+            {page==="matches"&&<MatchesPage matches={filteredMatches} currentUserId={profile!.id} onCreate={()=>setModal("create")} onJoin={joinMatch} onOpen={openMatch} onDelete={deleteMatchFromList}/>}
             {page==="activity"&&<ActivityPage activity={activity}/>}
             {page==="profile"&&<ProfilePage profile={profile!} onSave={async p=>{if(isSupabaseConfigured){const {error}=await getSupabase()!.from("user_profiles").update({profile_name:p.profileName,full_name:p.fullName||null,city:p.city||null,favourite_sport_id:p.favouriteSport}).eq("id",p.id);if(error){setToast(error.message);return;}}else saveProfile(p);setProfile(p);notify("Profile updated.");}} onSignOut={signOut}/>}
-            {page==="score"&&<CricketWorkspace mode="score" match={currentMatch} userId={profile!.id} onBack={()=>go("matches")} onToast={notify}/>}
-            {page==="teams"&&<CricketWorkspace mode="teams" match={null} userId={profile!.id} onToast={notify}/>}
-            {page==="players"&&<CricketWorkspace mode="players" match={null} userId={profile!.id} onToast={notify}/>}
-            {page==="community"&&<CricketWorkspace mode="community" match={null} userId={profile!.id} onToast={notify}/>}
+            {page==="score"&&<CricketWorkspace mode="score" match={currentMatch} userId={profile!.id} onBack={()=>go("matches")} onToast={notify} onNavigate={go} onMatchesChanged={()=>{void refreshCommunityData(profile!.id);}}/>}
+            {page==="teams"&&<CricketWorkspace mode="teams" match={null} userId={profile!.id} onToast={notify} onNavigate={go}/>}
+            {page==="players"&&<CricketWorkspace mode="players" match={null} userId={profile!.id} onToast={notify} onNavigate={go}/>}
+            {page==="community"&&<CricketWorkspace mode="community" match={null} userId={profile!.id} onToast={notify} onNavigate={go}/>}
           </motion.div>
         </AnimatePresence>
       </main>
@@ -354,8 +431,18 @@ export default function SkorApp() {
           <label>Venue<input required value={form.venue} onChange={e=>setForm({...form,venue:e.target.value})} placeholder="Ground or turf name"/></label>
           <div className="form-row"><label>Date<input type="date" value={form.date} onChange={e=>setForm({...form,date:e.target.value})}/></label><label>Start time<input type="time" value={form.time} onChange={e=>setForm({...form,time:e.target.value})}/></label></div>
           <div className="form-row"><label>Format<select value={form.format} onChange={e=>setForm({...form,format:e.target.value,overs:Number(e.target.value.replace(/\D/g,""))||20})}><option>T10</option><option>T15</option><option>T20</option><option>40 Overs</option><option>50 Overs</option></select></label><label>Players<input type="number" min="4" max="30" value={form.maxPlayers} onChange={e=>setForm({...form,maxPlayers:Number(e.target.value)})}/></label></div>
-          <div className="form-row"><label>Team A <select required value={teamAId} onChange={e=>{setTeamAId(e.target.value);const t=cricketTeams.find(x=>x.id===e.target.value);if(t)setForm({...form,teamA:t.name});}}><option value="">Select a saved team</option>{cricketTeams.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label><label>Team B <select required value={teamBId} onChange={e=>{setTeamBId(e.target.value);const t=cricketTeams.find(x=>x.id===e.target.value);if(t)setForm({...form,teamB:t.name});}}><option value="">Select a saved team</option>{cricketTeams.filter(t=>t.id!==teamAId).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label></div>
-          <Button type="submit" className="wide">CREATE MATCH <ArrowRight size={16}/></Button>
+          {cricketTeams.length < 2 ? (
+            <div className="inline-error">
+              Add players in Players and create at least 2 teams in Teams before creating a match.{" "}
+              <button type="button" className="inline-link" onClick={() => { setModal(null); go("teams"); }}>GO TO TEAMS →</button>
+            </div>
+          ) : (
+            <div className="form-row">
+              <label>Team A <select required value={teamAId} onChange={e=>{setTeamAId(e.target.value);const t=cricketTeams.find(x=>x.id===e.target.value);if(t)setForm({...form,teamA:t.name});}}><option value="">Select Team A</option>{cricketTeams.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+              <label>Team B <select required value={teamBId} onChange={e=>{setTeamBId(e.target.value);const t=cricketTeams.find(x=>x.id===e.target.value);if(t)setForm({...form,teamB:t.name});}}><option value="">Select Team B</option>{cricketTeams.filter(t=>t.id!==teamAId).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+            </div>
+          )}
+          <Button type="submit" className="wide" disabled={cricketTeams.length < 2}>CREATE MATCH <ArrowRight size={16}/></Button>
         </form>:<div className="join-list">{upcoming.map(m=><div className="join-row" key={m.id}><div><b>{m.title}</b><small><MapPin size={12}/> {m.venue} · {m.date}</small><small>{m.players.length}/{m.maxPlayers} players · Hosted by {m.host}</small></div><Button onClick={()=>joinMatch(m)} variant="secondary">JOIN</Button></div>)}{upcoming.length===0&&<EmptyState title="No upcoming matches" copy="Create the first game and bring your team together."/>}</div>}
       </ModalShell>}
     </AnimatePresence>
@@ -370,10 +457,10 @@ function PageTitle({eyebrow,title,copy,action}:{eyebrow:string;title:string;copy
 function StatCard({icon,value,label,accent=false}:{icon:React.ReactNode;value:string;label:string;accent?:boolean}) {
   return <div className={`stat-card ${accent?"stat-accent":""}`}><span>{icon}</span><div><b>{value}</b><small>{label}</small></div></div>;
 }
-function MatchRow({match,onOpen,onJoin}:{match:Match;onOpen:()=>void;onJoin?:()=>void}) {
-  return <div className="match-row"><div className="match-date"><b>{new Date(match.date+"T00:00:00").toLocaleDateString("en-IN",{day:"2-digit"})}</b><small>{new Date(match.date+"T00:00:00").toLocaleDateString("en-IN",{month:"short"}).toUpperCase()}</small></div><div className="match-info"><b>{match.title}</b><small><MapPin size={12}/> {match.venue}</small><small><Clock3 size={12}/> {match.time} · {match.format} · {match.players.length}/{match.maxPlayers} players</small></div><span className={`status status-${match.status}`}>{match.status}</span><div className="match-actions"><Button variant="ghost" onClick={onOpen}>DETAILS <ChevronRight size={14}/></Button>{onJoin&&<Button variant="secondary" onClick={onJoin}>JOIN</Button>}</div></div>;
+function MatchRow({match,isCreator,onOpen,onJoin,onDelete}:{match:Match;isCreator:boolean;onOpen:()=>void;onJoin?:()=>void;onDelete?:()=>void}) {
+  return <div className="match-row"><div className="match-date"><b>{new Date(match.date+"T00:00:00").toLocaleDateString("en-IN",{day:"2-digit"})}</b><small>{new Date(match.date+"T00:00:00").toLocaleDateString("en-IN",{month:"short"}).toUpperCase()}</small></div><div className="match-info"><b>{match.title}</b><small><MapPin size={12}/> {match.venue} · {match.teamA} vs {match.teamB}</small><small><Clock3 size={12}/> {match.time} · {match.format} · {match.players.length}/{match.maxPlayers} players{isCreator ? " · Created by you" : ` · Host: ${match.host}`}</small></div><span className={`status status-${match.status}`}>{match.status}</span><div className="match-actions"><Button variant={isCreator ? "primary" : "ghost"} onClick={onOpen}>{isCreator && match.status !== "completed" ? "SCORE" : "VIEW SCORECARD"} <ChevronRight size={14}/></Button>{onJoin&&<Button variant="secondary" onClick={onJoin}>JOIN</Button>}{isCreator&&onDelete&&<button type="button" className="cw-delete-match" onClick={onDelete} aria-label="Delete match"><Trash2 size={13}/> DELETE</button>}</div></div>;
 }
-function HomePage({profile,matches,onGo,onCreate,onOpenMatch}:{profile:UserProfile;matches:Match[];onGo:(p:Page)=>void;onCreate:()=>void;onOpenMatch:(m:Match)=>void}) {
+function HomePage({profile,matches,onGo,onCreate,onOpenMatch,onDelete}:{profile:UserProfile;matches:Match[];onGo:(p:Page)=>void;onCreate:()=>void;onOpenMatch:(m:Match)=>void;onDelete:(m:Match)=>void}) {
   const live=matches.filter(m=>m.status==="live");
   const next=matches.filter(m=>m.status==="upcoming").slice(0,2);
   return <div className="page-stack">
@@ -382,27 +469,26 @@ function HomePage({profile,matches,onGo,onCreate,onOpenMatch}:{profile:UserProfi
     <div className="stats-grid"><StatCard icon={<Trophy/>} value="01" label="SPORT ACTIVE" accent/><StatCard icon={<CalendarDays/>} value={String(matches.length).padStart(2,"0")} label="MATCHES CREATED"/><StatCard icon={<Users/>} value={String(matches.reduce((a,m)=>a+m.players.length,0)).padStart(2,"0")} label="PLAYER SPOTS"/><StatCard icon={<Flame/>} value={String(live.length).padStart(2,"0")} label="LIVE RIGHT NOW"/></div>
     <section className="section-block"><div className="section-heading"><div><div className="eyebrow">PICK YOUR PLAYGROUND</div><h2>Explore sports<span className="lime">.</span></h2></div><button className="inline-link" onClick={()=>onGo("sports")}>VIEW ALL <ArrowRight size={15}/></button></div><div className="sports-grid">{sportCards.slice(0,4).map(s=><SportTile key={s.id} sport={s} onClick={()=>onGo(s.id==="cricket"?"cricket":"sports")}/>)}</div></section>
     <section className="section-block"><div className="section-heading"><div><div className="eyebrow">MAKE IT HAPPEN</div><h2>Get in the game<span className="lime">.</span></h2></div></div><div className="quick-actions"><button onClick={onCreate}><span className="quick-icon"><Plus/></span><b>Create a match</b><small>Set up your next game</small><ArrowRight className="quick-arrow"/></button><button onClick={()=>onGo("matches")}><span className="quick-icon"><Search/></span><b>Find a match</b><small>Join players near you</small><ArrowRight className="quick-arrow"/></button><button onClick={()=>onGo("cricket")}><span className="quick-icon"><ChartNoAxesCombined/></span><b>Cricket central</b><small>Scores, teams and stats</small><ArrowRight className="quick-arrow"/></button></div></section>
-    <section className="section-block"><div className="section-heading"><div><div className="eyebrow">UP NEXT</div><h2>Upcoming matches<span className="lime">.</span></h2></div><button className="inline-link" onClick={()=>onGo("matches")}>ALL MATCHES <ArrowRight size={15}/></button></div>{next.length?next.map(m=><MatchRow key={m.id} match={m} onOpen={()=>onOpenMatch(m)}/>):<EmptyState title="Your next game starts here" copy="Create a match or join a game to get moving."/>}</section>
+    <section className="section-block"><div className="section-heading"><div><div className="eyebrow">UP NEXT</div><h2>Upcoming matches<span className="lime">.</span></h2></div><button className="inline-link" onClick={()=>onGo("matches")}>ALL MATCHES <ArrowRight size={15}/></button></div>{next.length?next.map(m=><MatchRow key={m.id} match={m} isCreator={m.hostId===profile.id} onOpen={()=>onOpenMatch(m)} onDelete={()=>onDelete(m)}/>):<EmptyState title="Your next game starts here" copy="Create a match or join a game to get moving."/>}</section>
   </div>;
 }
 function SportTile({sport,onClick}:{sport:typeof sportCards[number];onClick:()=>void}) {
   return <motion.button whileHover={{y:-5}} whileTap={{scale:.98}} className={`sport-tile ${sport.className}`} onClick={onClick}><span className="tile-top"><small>{sport.tag}</small><ArrowDownRight size={17}/></span><span className="tile-emoji">{sport.emoji}</span><span className="tile-name">{sport.name}</span><span className="tile-sub">{sport.sub}</span></motion.button>;
 }
 function SportsPage({onSelect,onToast}:{onSelect:()=>void;onToast:(m:string)=>void}) {
-  return <div className="page-stack"><PageTitle eyebrow="DISCOVER YOUR NEXT OBSESSION" title="Find your sport." copy="Every game has a place here. Pick your playground and bring your people."/><div className="sports-page-grid">{sportCards.map(s=><div key={s.id} className="sports-page-card"><SportTile sport={s} onClick={s.id==="cricket"?onSelect:()=>onToast(`${s.name} is on our roadmap. Cricket is live first!`)}/><p>{s.id==="cricket"?"Create games, find players, track scores and build your cricket community.":"We're getting this sport ready for the SKOR community."}</p></div>)}</div><div className="roadmap-banner"><Sparkles/><div><b>More sports. More ways to play.</b><p>We're building the next chapters of SKOR one sport at a time.</p></div></div></div>;
+  return <div className="page-stack"><PageTitle eyebrow="DISCOVER YOUR NEXT OBSESSION" title="Find your sport." copy="Every game has a place here. Pick your playground and bring your people."/><div className="sports-page-grid">{sportCards.map(s=><div key={s.id} className="sports-page-card"><SportTile sport={s} onClick={s.id==="cricket"?onSelect:()=>onToast(`${s.name} is on our roadmap. Cricket is live first!`)}/><p>{s.id==="cricket"?"Create games, find players, track scores and build your cricket community.":"We're getting this sport ready for the SKOR community."}</p></div>)}</div><div className="roadmap-banner"><Sparkles/><div><b>More sports. More ways to play.</b><p>We&apos;re building the next chapters of SKOR one sport at a time.</p></div></div></div>;
 }
-function CricketPage({matches,onCreate,onJoin,onScore,onOpenMatch}:{matches:Match[];onCreate:()=>void;onJoin:()=>void;onScore:()=>void;onOpenMatch:(m:Match)=>void}) {
-  const live=matches.find(m=>m.status==="live");
+function CricketPage({matches,currentUserId,onCreate,onJoin,onScore,onOpenMatch,onDelete}:{matches:Match[];currentUserId:string;onCreate:()=>void;onJoin:()=>void;onScore:()=>void;onOpenMatch:(m:Match)=>void;onDelete:(m:Match)=>void}) {
   return <div className="page-stack"><div className="cricket-hero-panel"><div className="eyebrow">SKOR SPORTS / CRICKET</div><h1>THE GAME.<br/><em>YOUR RULES.</em></h1><p>From the first ball to the final over, make every match a moment worth remembering.</p><div className="hero-cta-row"><Button onClick={onCreate}><Plus size={16}/> CREATE MATCH</Button><Button variant="secondary" onClick={onJoin}>FIND A MATCH <Search size={15}/></Button></div><div className="cricket-hero-ball">🏏</div></div>
     <div className="section-heading"><div><div className="eyebrow">YOUR CRICKET HUB</div><h2>Cricket central<span className="lime">.</span></h2></div></div>
-    <div className="cricket-feature-grid"><button onClick={onCreate}><Plus/><b>Create a match</b><small>Host a game and invite your squad.</small></button><button onClick={onJoin}><Users/><b>Join a match</b><small>Find a game and get on the team sheet.</small></button><button onClick={()=>onScore()}><ChartNoAxesCombined/><b>Live scoring</b><small>Keep the score moving ball by ball.</small></button><button onClick={()=>onOpenMatch(matches[0])}><Medal/><b>Match history</b><small>Look back at your recent games.</small></button></div>
-    <section className="section-block"><div className="section-heading"><div><div className="eyebrow">ON THE CALENDAR</div><h2>Cricket matches<span className="lime">.</span></h2></div></div>{matches.length?matches.map(m=><MatchRow key={m.id} match={m} onOpen={()=>onOpenMatch(m)}/>):<EmptyState title="No cricket matches yet" copy="Create the first match and get your squad together."/>}</section>
+    <div className="cricket-feature-grid"><button onClick={onCreate}><Plus/><b>Create a match</b><small>Host a game and invite your squad.</small></button><button onClick={onJoin}><Users/><b>Join a match</b><small>Find a game and get on the team sheet.</small></button><button onClick={()=>onScore()}><ChartNoAxesCombined/><b>Live scoring</b><small>Keep the score moving ball by ball.</small></button><button onClick={()=>{if(matches[0])onOpenMatch(matches[0]);}}><Medal/><b>Match history</b><small>Look back at your recent games.</small></button></div>
+    <section className="section-block"><div className="section-heading"><div><div className="eyebrow">ON THE CALENDAR</div><h2>Cricket matches<span className="lime">.</span></h2></div></div>{matches.length?matches.map(m=><MatchRow key={m.id} match={m} isCreator={m.hostId===currentUserId} onOpen={()=>onOpenMatch(m)} onDelete={()=>onDelete(m)}/>):<EmptyState title="No cricket matches yet" copy="Create the first match and get your squad together."/>}</section>
   </div>;
 }
-function MatchesPage({matches,onCreate,onJoin,onOpen}:{matches:Match[];onCreate:()=>void;onJoin:(m:Match)=>void;onOpen:(m:Match)=>void}) {
+function MatchesPage({matches,currentUserId,onCreate,onJoin,onOpen,onDelete}:{matches:Match[];currentUserId:string;onCreate:()=>void;onJoin:(m:Match)=>void;onOpen:(m:Match)=>void;onDelete:(m:Match)=>void}) {
   const [filter,setFilter]=useState<"all"|"upcoming"|"live"|"completed">("all");
   const rows=matches.filter(m=>filter==="all"||m.status===filter);
-  return <div className="page-stack"><PageTitle eyebrow="THE FIXTURES" title="Matches." copy="Find a game, bring your squad or follow the action." action={<Button onClick={onCreate}><Plus size={16}/> CREATE MATCH</Button>}/><div className="filter-tabs">{(["all","upcoming","live","completed"] as const).map(f=><button key={f} className={filter===f?"selected":""} onClick={()=>setFilter(f)}>{f==="all"?"All matches":f[0].toUpperCase()+f.slice(1)}</button>)}</div>{rows.length?rows.map(m=><MatchRow key={m.id} match={m} onOpen={()=>onOpen(m)} onJoin={m.status==="upcoming"?()=>onJoin(m):undefined}/>):<EmptyState title="No matches in this view" copy="Try another filter or create a new game."/>}</div>;
+  return <div className="page-stack"><PageTitle eyebrow="THE FIXTURES" title="Matches." copy="Find a game, bring your squad or follow the action." action={<Button onClick={onCreate}><Plus size={16}/> CREATE MATCH</Button>}/><div className="filter-tabs">{(["all","upcoming","live","completed"] as const).map(f=><button key={f} className={filter===f?"selected":""} onClick={()=>setFilter(f)}>{f==="all"?"All matches":f[0].toUpperCase()+f.slice(1)}</button>)}</div>{rows.length?rows.map(m=><MatchRow key={m.id} match={m} isCreator={m.hostId===currentUserId} onOpen={()=>onOpen(m)} onJoin={m.status==="upcoming"?()=>onJoin(m):undefined} onDelete={()=>onDelete(m)}/>):<EmptyState title="No matches in this view" copy="Try another filter or create a new game."/>}</div>;
 }
 function ActivityPage({activity}:{activity:{id:string;message:string;at:string}[]}) {
   return <div className="page-stack"><PageTitle eyebrow="YOUR LATEST UPDATES" title="Activity." copy="All the little moments that make up your SKOR journey."/><div className="activity-list">{activity.length?activity.map(a=><div key={a.id} className="activity-row"><span><Activity size={17}/></span><div><b>{a.message}</b><small>{new Date(a.at).toLocaleString("en-IN")}</small></div></div>):<EmptyState title="It's quiet for now" copy="Your match updates and community activity will show up here."/>}</div></div>;

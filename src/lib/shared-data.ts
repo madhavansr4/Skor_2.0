@@ -1,6 +1,52 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Match, SportId, UserProfile } from "./types";
 
+type ProfileRow = {
+  id: string;
+  profile_name: string;
+  full_name: string | null;
+  city: string | null;
+  favourite_sport_id: SportId | null;
+  created_at: string;
+};
+
+type MatchRow = {
+  id: string;
+  title: string;
+  venue_name: string | null;
+  starts_at: string;
+  match_format: string | null;
+  overs_per_innings: number | null;
+  created_by: string;
+  sport_id: SportId;
+  status: Match["status"] | "cancelled" | "abandoned";
+  max_players: number | null;
+  team_a_name: string | null;
+  team_b_name: string | null;
+  team_a_id: string | null;
+  team_b_id: string | null;
+  score_a: number | null;
+  wickets_a: number | null;
+  overs_a: number | string | null;
+  score_b: number | null;
+  wickets_b: number | null;
+  overs_b: number | string | null;
+};
+
+type ParticipantRow = {
+  match_id: string;
+  user_id: string;
+  status: string;
+};
+
+type ActivityRow = {
+  id: string;
+  actor_id: string;
+  event_type: string;
+  payload: { message?: string } | null;
+  created_at: string;
+};
+
 // Convert the normalized PostgreSQL rows into the UI's view model.
 export async function loadCommunityData(supabase: SupabaseClient, currentUserId: string) {
   const [profileResult, matchResult, participantResult, activityResult] = await Promise.all([
@@ -13,16 +59,16 @@ export async function loadCommunityData(supabase: SupabaseClient, currentUserId:
   if (matchResult.error) throw matchResult.error;
   if (participantResult.error) throw participantResult.error;
 
-  const profiles = profileResult.data ?? [];
-  const profileById = new Map(profiles.map((p: any) => [p.id, p]));
-  const participants = participantResult.data ?? [];
-  const matches: Match[] = (matchResult.data ?? []).map((row: any) => {
-    const hostProfile: any = profileById.get(row.created_by);
+  const profiles = (profileResult.data ?? []) as ProfileRow[];
+  const profileById = new Map(profiles.map((p) => [p.id, p]));
+  const participants = (participantResult.data ?? []) as ParticipantRow[];
+  const matches: Match[] = ((matchResult.data ?? []) as MatchRow[]).map((row) => {
+    const hostProfile = profileById.get(row.created_by);
     const start = new Date(row.starts_at);
     const matchPlayers = participants
-      .filter((p: any) => p.match_id === row.id && p.status === "confirmed")
-      .map((p: any) => (profileById.get(p.user_id) as any)?.profile_name)
-      .filter(Boolean);
+      .filter((p) => p.match_id === row.id && p.status === "confirmed")
+      .map((p) => profileById.get(p.user_id)?.profile_name)
+      .filter((name): name is string => Boolean(name));
     return {
       id: row.id,
       title: row.title,
@@ -32,7 +78,8 @@ export async function loadCommunityData(supabase: SupabaseClient, currentUserId:
       format: row.match_format || "T20",
       overs: row.overs_per_innings || 20,
       host: hostProfile?.profile_name || "SKOR Player",
-      sport: row.sport_id as SportId,
+      hostId: row.created_by,
+      sport: row.sport_id,
       status: row.status === "cancelled" || row.status === "abandoned" ? "completed" : row.status,
       players: matchPlayers,
       maxPlayers: row.max_players || 22,
@@ -49,13 +96,13 @@ export async function loadCommunityData(supabase: SupabaseClient, currentUserId:
     };
   });
 
-  const activity = (activityResult.data ?? []).map((event: any) => ({
+  const activity = ((activityResult.data ?? []) as ActivityRow[]).map((event) => ({
     id: event.id,
     message: event.payload?.message || event.event_type.replaceAll("_", " "),
     at: event.created_at
   }));
 
-  const ownRow: any = profiles.find((p: any) => p.id === currentUserId);
+  const ownRow = profiles.find((p) => p.id === currentUserId);
   const ownProfile: UserProfile | null = ownRow ? {
     id: ownRow.id,
     phone: "",
